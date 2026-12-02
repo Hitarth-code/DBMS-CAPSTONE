@@ -5,13 +5,31 @@ const { URL } = require('url');
 
 const { connect } = require('./db');
 const { parseDate, today } = require('./utils');
-const vehicles = require('./services/vehicles');
-const customers = require('./services/customers');
-const bookings = require('./services/bookings');
-const returns = require('./services/returns');
-const payments = require('./services/payments');
-const maintenance = require('./services/maintenance');
-const reports = require('./services/reports');
+const mongoServices = {
+  vehicles: require('./services/vehicles'),
+  customers: require('./services/customers'),
+  bookings: require('./services/bookings'),
+  returns: require('./services/returns'),
+  payments: require('./services/payments'),
+  maintenance: require('./services/maintenance'),
+  reports: require('./services/reports')
+};
+const { createDemoStore } = require('./demo-store');
+
+let demoStore = null;
+async function getBackend() {
+  if (process.env.DEMO_MODE === '1') {
+    if (!demoStore) demoStore = createDemoStore();
+    return demoStore;
+  }
+  try {
+    await connect();
+    return mongoServices;
+  } catch {
+    if (!demoStore) demoStore = createDemoStore();
+    return demoStore;
+  }
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_FILE = path.join(__dirname, 'public', 'index.html');
@@ -45,6 +63,7 @@ async function handleApi(req, res, urlObj) {
   const method = req.method;
 
   try {
+    const { vehicles, customers, bookings, returns, payments, maintenance, reports } = await getBackend();
     // Vehicles
     if (method === 'GET' && pathname === '/api/vehicles') {
       const start = urlObj.searchParams.get('start');
@@ -212,7 +231,6 @@ async function handler(req, res) {
   const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
 
   if (urlObj.pathname.startsWith('/api/')) {
-    await connect();
     return handleApi(req, res, urlObj);
   }
 
@@ -236,14 +254,9 @@ module.exports = handler;
 
 if (require.main === module) {
   const server = http.createServer(handler);
-  connect()
-    .then(() => {
-      server.listen(PORT, () => {
-        console.log(`Fleet Rental Web Dashboard running at http://localhost:${PORT}`);
-      });
-    })
-    .catch(err => {
-      console.error('Could not connect to MongoDB:', err.message);
-      process.exit(1);
+  getBackend().then(() => {
+    server.listen(PORT, () => {
+      console.log(`Fleet Rental Web Dashboard running at http://localhost:${PORT}`);
     });
+  });
 }
