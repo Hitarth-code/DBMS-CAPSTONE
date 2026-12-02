@@ -11,7 +11,7 @@ const payments = require('./services/payments');
 const maintenance = require('./services/maintenance');
 const reports = require('./services/reports');
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+let rl = null;
 
 async function ask(question) {
   const answer = await rl.question(question);
@@ -239,6 +239,7 @@ const menu = [
 ];
 
 async function main() {
+  rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   await connect();
   console.log('Connected to MongoDB.');
 
@@ -267,7 +268,11 @@ async function main() {
   await close();
 }
 
-main().catch(err => {
-  console.error('Could not start:', err.message);
-  process.exit(1);
-});
+module.exports = require('./server');
+
+if (require.main === module) {
+  main().catch(err => {
+    console.error('Could not start:', err.message);
+    process.exit(1);
+  });
+}
