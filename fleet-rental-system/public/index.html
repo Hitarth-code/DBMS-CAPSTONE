@@ -694,7 +694,8 @@
       <header class="topbar">
         <h1 class="topbar-title" id="page-title">Overview &amp; reports</h1>
         <div class="topbar-actions">
-          <span class="db-pill"><span class="dot dot-live"></span>MongoDB live</span>
+          <span class="db-pill" id="mode-pill"><span class="dot dot-live"></span>MongoDB live</span>
+          <button class="btn btn-secondary btn-sm" id="reset-demo-btn" style="display:none;" onclick="resetDemo()">Reset demo</button>
           <button class="btn btn-secondary btn-sm" onclick="refreshAll()">Refresh</button>
         </div>
       </header>
@@ -929,6 +930,376 @@
   <script>
     let cacheVehicles = [];
     let cacheCustomers = [];
+    let backendMode = null;
+    const DEMO_STORAGE_KEY = 'fleet_rental_demo_v1';
+
+    function round2(n) { return Math.round(n * 100) / 100; }
+    function parseIso(s) {
+      const d = new Date(s + 'T00:00:00Z');
+      if (isNaN(d.getTime())) throw new Error('Invalid date: ' + s);
+      return d;
+    }
+    function todayUtc() {
+      const n = new Date();
+      return new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate()));
+    }
+    function addDaysUtc(d, days) { return new Date(d.getTime() + days * 86400000); }
+    function daysDiff(a, b) { return Math.round((new Date(b) - new Date(a)) / 86400000); }
+
+    function createSeededDemoState() {
+      const s = {
+        counters: { booking: 0, agreement: 0, payment: 0, maintenance: 0 },
+        vehicles: [], customers: [], bookings: [], agreements: [], payments: [], maintenance: []
+      };
+      const nextNo = (k, p) => { s.counters[k] += 1; return p + String(s.counters[k]).padStart(4, '0'); };
+      const addV = (regNo, make, model, type, dailyRate, odometer) => {
+        s.vehicles.push({ _id: 'v_' + (s.vehicles.length + 1), regNo, make, model, type, dailyRate, odometer, status: 'available' });
+      };
+      const addC = (name, phone, email, licenseNo, licenseExpiry) => {
+        s.customers.push({ _id: 'c_' + (s.customers.length + 1), name, phone, email, licenseNo, licenseExpiry: licenseExpiry + 'T00:00:00.000Z' });
+      };
+      [
+        ['HR26AB1001', 'Maruti', 'Swift', 'hatchback', 1800, 15200],
+        ['HR26CD2002', 'Hyundai', 'i20', 'hatchback', 1900, 22100],
+        ['HR38EF3003', 'Honda', 'City', 'sedan', 2600, 30500],
+        ['HR51GH4004', 'Toyota', 'Innova', 'suv', 4200, 48000],
+        ['HR26JK5005', 'Mahindra', 'Thar', 'suv', 4800, 12000],
+        ['HR10LM6006', 'Hyundai', 'Creta', 'suv', 3800, 27300],
+        ['HR55NP7007', 'Tata', 'Nexon', 'suv', 3000, 9800],
+        ['HR26QR8008', 'Maruti', 'Dzire', 'sedan', 2200, 18400]
+      ].forEach(v => addV(...v));
+      const custs = [
+        ['Rohit Sharma', '9810000001', 'rohit@example.com', 'HR0620180001234', '2031-05-20'],
+        ['Neha Verma', '9810000002', 'neha@example.com', 'DL0420190004567', '2032-08-14'],
+        ['Aman Singh', '9810000003', 'aman@example.com', 'HR2620170007890', '2029-03-01'],
+        ['Pooja Yadav', '9810000004', 'pooja@example.com', 'UP1420200002345', '2030-11-30'],
+        ['Karan Mehta', '9810000005', 'karan@example.com', 'RJ1420160006789', '2028-01-15'],
+        ['Simran Kaur', '9810000006', 'simran@example.com', 'PB0820150003210', '2026-12-10']
+      ];
+      custs.forEach(c => addC(...c));
+
+      const t = todayUtc();
+      const bookAndStart = (regNo, email, startD, endD, method) => {
+        const v = s.vehicles.find(x => x.regNo === regNo);
+        const c = s.customers.find(x => x.email === email);
+        const days = daysDiff(startD, endD);
+        const base = v.dailyRate * days;
+        const disc = days >= 7 ? base * 0.10 : 0;
+        const est = round2((base - disc) * 1.18);
+        const b = {
+          _id: 'b_' + (s.bookings.length + 1), bookingNo: nextNo('booking', 'BK-'),
+          vehicleId: v._id, customerId: c._id, startDate: startD.toISOString(), endDate: endD.toISOString(),
+          days, dailyRate: v.dailyRate, estimate: est, status: 'booked'
+        };
+        s.bookings.push(b);
+        return b;
+      };
+      const startB = (b, method, onD) => {
+        const v = s.vehicles.find(x => x._id === b.vehicleId);
+        const dep = round2(b.estimate * 0.20);
+        s.agreements.push({ agreementNo: nextNo('agreement', 'AGR-'), bookingId: b._id, startOdometer: v.odometer, depositAmount: dep, signedOn: onD.toISOString() });
+        s.payments.push({ paymentNo: nextNo('payment', 'PAY-'), bookingId: b._id, amount: dep, method, type: 'deposit', paidOn: onD.toISOString() });
+        b.status = 'active';
+        v.status = 'rented';
+      };
+      const returnB = (b, retD, endOdo, dmg, method) => {
+        const v = s.vehicles.find(x => x._id === b.vehicleId);
+        const lateDays = retD > new Date(b.endDate) ? daysDiff(b.endDate, retD) : 0;
+        const lateFee = round2(b.dailyRate * 1.5 * lateDays);
+        const total = round2(b.estimate + lateFee + dmg);
+        const paid = s.payments.filter(p => p.bookingId === b._id).reduce((sum, p) => sum + p.amount, 0);
+        const bal = round2(total - paid);
+        if (bal !== 0) s.payments.push({ paymentNo: nextNo('payment', 'PAY-'), bookingId: b._id, amount: bal, method, type: bal > 0 ? 'final' : 'refund', paidOn: retD.toISOString() });
+        b.status = 'completed';
+        b.finalCharge = total;
+        v.status = 'available';
+        v.odometer = endOdo;
+      };
+
+      const history = [
+        ['HR26AB1001', 0, -150, 4, 0, 520, 0], ['HR26AB1001', 2, -120, 7, 0, 980, 0],
+        ['HR26AB1001', 1, -60, 3, 1, 410, 1500], ['HR26CD2002', 1, -140, 5, 0, 700, 0],
+        ['HR26CD2002', 3, -90, 2, 0, 260, 0], ['HR26CD2002', 4, -45, 6, 2, 880, 0],
+        ['HR38EF3003', 2, -130, 3, 0, 390, 0], ['HR38EF3003', 4, -75, 10, 0, 1500, 0],
+        ['HR38EF3003', 0, -30, 4, 0, 540, 3000], ['HR51GH4004', 3, -110, 8, 0, 1300, 0],
+        ['HR51GH4004', 4, -50, 5, 1, 900, 0], ['HR26JK5005', 1, -95, 3, 0, 300, 5000],
+        ['HR26JK5005', 0, -40, 4, 0, 480, 0], ['HR10LM6006', 1, -85, 6, 0, 840, 0],
+        ['HR10LM6006', 2, -25, 3, 0, 350, 0], ['HR55NP7007', 3, -70, 5, 0, 650, 0],
+        ['HR26QR8008', 4, -20, 4, 0, 500, 0]
+      ].sort((a, b) => a[2] - b[2]);
+
+      history.forEach(h => {
+        const st = addDaysUtc(t, h[2]);
+        const en = addDaysUtc(st, h[3]);
+        const ret = addDaysUtc(en, h[4]);
+        const b = bookAndStart(h[0], custs[h[1]][2], st, en, 'cash');
+        startB(b, 'cash', st);
+        const v = s.vehicles.find(x => x.regNo === h[0]);
+        returnB(b, ret, v.odometer + h[5], h[6], 'upi');
+      });
+
+      const activeB = bookAndStart('HR55NP7007', custs[5][2], addDaysUtc(t, -2), addDaysUtc(t, 3), 'card');
+      startB(activeB, 'card', addDaysUtc(t, -2));
+      bookAndStart('HR26QR8008', custs[1][2], addDaysUtc(t, 5), addDaysUtc(t, 8), 'cash');
+      bookAndStart('HR26AB1001', custs[4][2], addDaysUtc(t, 10), addDaysUtc(t, 15), 'cash');
+
+      s.maintenance.push(
+        { maintenanceNo: nextNo('maintenance', 'MNT-'), vehicleId: s.vehicles[1]._id, type: 'service', description: 'Regular service and oil change', startDate: addDaysUtc(t, -100).toISOString(), endDate: addDaysUtc(t, -98).toISOString(), cost: 3500, status: 'done' },
+        { maintenanceNo: nextNo('maintenance', 'MNT-'), vehicleId: s.vehicles[2]._id, type: 'repair', description: 'Bumper repair and paint', startDate: addDaysUtc(t, -62).toISOString(), endDate: addDaysUtc(t, -59).toISOString(), cost: 6200, status: 'done' },
+        { maintenanceNo: nextNo('maintenance', 'MNT-'), vehicleId: s.vehicles[5]._id, type: 'inspection', description: 'Yearly inspection', startDate: addDaysUtc(t, 20).toISOString(), endDate: addDaysUtc(t, 22).toISOString(), cost: null, status: 'scheduled' }
+      );
+      return s;
+    }
+
+    function loadDemoState() {
+      try {
+        const raw = localStorage.getItem(DEMO_STORAGE_KEY);
+        if (raw) return JSON.parse(raw);
+      } catch {}
+      const fresh = createSeededDemoState();
+      localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(fresh));
+      return fresh;
+    }
+
+    function saveDemoState(s) {
+      localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(s));
+    }
+
+    function resetDemo() {
+      localStorage.removeItem(DEMO_STORAGE_KEY);
+      toast('Demo data reset to initial snapshot');
+      refreshAll().then(() => loadRangeReports());
+    }
+
+    function localDemoApi(url, opts = {}) {
+      const s = loadDemoState();
+      const method = (opts.method || 'GET').toUpperCase();
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      const u = new URL(url, window.location.origin);
+      const p = u.pathname;
+      const nextNo = (k, pre) => { s.counters[k] += 1; return pre + String(s.counters[k]).padStart(4, '0'); };
+      const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+      if (method === 'GET' && p === '/api/vehicles') {
+        const st = u.searchParams.get('start'), en = u.searchParams.get('end'), type = u.searchParams.get('type');
+        if (st && en) {
+          const sd = parseIso(st), ed = parseIso(en);
+          const busy = new Set();
+          s.bookings.forEach(b => { if ((b.status === 'booked' || b.status === 'active') && new Date(b.startDate) < ed && new Date(b.endDate) > sd) busy.add(b.vehicleId); });
+          s.maintenance.forEach(m => { if (new Date(m.startDate) < ed && new Date(m.endDate) > sd) busy.add(m.vehicleId); });
+          return s.vehicles.filter(v => !busy.has(v._id) && (!type || v.type === type)).sort((a, b) => a.dailyRate - b.dailyRate);
+        }
+        return [...s.vehicles].sort((a, b) => a.regNo.localeCompare(b.regNo));
+      }
+
+      if (method === 'POST' && p === '/api/vehicles') {
+        const regNo = body.regNo.trim().toUpperCase();
+        if (s.vehicles.some(v => v.regNo === regNo)) throw new Error('This record already exists (duplicate unique field)');
+        const v = { _id: 'v_' + Date.now(), regNo, make: body.make, model: body.model, type: body.type, dailyRate: Number(body.dailyRate), odometer: Number(body.odometer || 0), status: 'available' };
+        s.vehicles.push(v); saveDemoState(s); return v;
+      }
+
+      if (method === 'GET' && p === '/api/customers') {
+        return [...s.customers].sort((a, b) => a.name.localeCompare(b.name));
+      }
+
+      if (method === 'POST' && p === '/api/customers') {
+        const email = body.email.trim().toLowerCase(), licenseNo = body.licenseNo.trim().toUpperCase();
+        if (s.customers.some(c => c.email === email || c.licenseNo === licenseNo)) throw new Error('This record already exists (duplicate unique field)');
+        const c = { _id: 'c_' + Date.now(), name: body.name, phone: body.phone, email, licenseNo, licenseExpiry: parseIso(body.licenseExpiry).toISOString() };
+        s.customers.push(c); saveDemoState(s); return c;
+      }
+
+      if (method === 'GET' && p === '/api/bookings') {
+        const st = u.searchParams.get('status');
+        return s.bookings.filter(b => !st || b.status === st).map(b => {
+          const v = s.vehicles.find(x => x._id === b.vehicleId);
+          const c = s.customers.find(x => x._id === b.customerId);
+          return { bookingNo: b.bookingNo, regNo: v.regNo, customer: c.name, startDate: b.startDate, endDate: b.endDate, days: b.days, estimate: b.estimate, status: b.status };
+        }).sort((a, b) => new Date(b.startDate) - new Date(a.startDate));
+      }
+
+      if (method === 'POST' && p === '/api/bookings') {
+        const sd = parseIso(body.startDate), ed = parseIso(body.endDate);
+        if (ed <= sd) throw new Error('End date must be after the start date');
+        const v = s.vehicles.find(x => x.regNo === body.regNo.toUpperCase());
+        const c = s.customers.find(x => x.email === body.email.toLowerCase());
+        if (!v) throw new Error('Vehicle not found');
+        if (!c) throw new Error('Customer not found');
+        if (new Date(c.licenseExpiry) < ed) throw new Error('Driving license expires before the rental ends (' + c.licenseExpiry.slice(0, 10) + ')');
+        const clash = s.bookings.find(b => b.vehicleId === v._id && (b.status === 'booked' || b.status === 'active') && new Date(b.startDate) < ed && new Date(b.endDate) > sd);
+        if (clash) throw new Error('Vehicle is already booked ' + clash.startDate.slice(0, 10) + ' to ' + clash.endDate.slice(0, 10) + ' (' + clash.bookingNo + ')');
+        const mClash = s.maintenance.find(m => m.vehicleId === v._id && new Date(m.startDate) < ed && new Date(m.endDate) > sd);
+        if (mClash) throw new Error('Vehicle is in maintenance ' + mClash.startDate.slice(0, 10) + ' to ' + mClash.endDate.slice(0, 10));
+        const days = daysDiff(sd, ed), base = v.dailyRate * days, disc = days >= 7 ? base * 0.10 : 0, tax = (base - disc) * 0.18, total = round2(base - disc + tax);
+        const booking = { _id: 'b_' + Date.now(), bookingNo: nextNo('booking', 'BK-'), vehicleId: v._id, customerId: c._id, startDate: sd.toISOString(), endDate: ed.toISOString(), days, dailyRate: v.dailyRate, estimate: total, status: 'booked' };
+        s.bookings.push(booking); saveDemoState(s);
+        return { booking, bill: { base: round2(base), discount: round2(disc), tax: round2(tax), total } };
+      }
+
+      const startM = p.match(/^\/api\/bookings\/([^/]+)\/start$/);
+      if (method === 'POST' && startM) {
+        const b = s.bookings.find(x => x.bookingNo === decodeURIComponent(startM[1]));
+        if (!b) throw new Error('Booking not found');
+        if (b.status !== 'booked') throw new Error('Only a booked booking can be started (status is ' + b.status + ')');
+        const v = s.vehicles.find(x => x._id === b.vehicleId);
+        if (v.status !== 'available') throw new Error('Vehicle is not available right now (' + v.status + ')');
+        const dep = round2(b.estimate * 0.20);
+        const agr = { agreementNo: nextNo('agreement', 'AGR-'), bookingId: b._id, startOdometer: v.odometer, depositAmount: dep, signedOn: new Date().toISOString() };
+        s.agreements.push(agr);
+        s.payments.push({ paymentNo: nextNo('payment', 'PAY-'), bookingId: b._id, amount: dep, method: body.method || 'upi', type: 'deposit', paidOn: new Date().toISOString() });
+        b.status = 'active'; v.status = 'rented'; saveDemoState(s); return agr;
+      }
+
+      const retM = p.match(/^\/api\/bookings\/([^/]+)\/return$/);
+      if (method === 'POST' && retM) {
+        const b = s.bookings.find(x => x.bookingNo === decodeURIComponent(retM[1]));
+        if (!b || b.status !== 'active') throw new Error('This rental is not active');
+        const agr = s.agreements.find(a => a.bookingId === b._id);
+        const retD = parseIso(body.returnDate), endOdo = Number(body.endOdometer), dmg = Number(body.damageCharge || 0);
+        if (retD < new Date(b.startDate)) throw new Error('Return date is before the rental start');
+        if (endOdo < agr.startOdometer) throw new Error('End odometer cannot be less than start odometer (' + agr.startOdometer + ')');
+        const lateDays = retD > new Date(b.endDate) ? daysDiff(b.endDate, retD) : 0;
+        const lateFee = round2(b.dailyRate * 1.5 * lateDays);
+        const total = round2(b.estimate + lateFee + dmg);
+        const paid = s.payments.filter(x => x.bookingId === b._id).reduce((sum, x) => sum + x.amount, 0);
+        const balance = round2(total - paid);
+        if (balance !== 0) s.payments.push({ paymentNo: nextNo('payment', 'PAY-'), bookingId: b._id, amount: balance, method: body.method || 'upi', type: balance > 0 ? 'final' : 'refund', paidOn: retD.toISOString() });
+        const kmDriven = endOdo - agr.startOdometer;
+        b.status = 'completed'; b.finalCharge = total;
+        const v = s.vehicles.find(x => x._id === b.vehicleId);
+        v.status = 'available'; v.odometer = endOdo;
+        saveDemoState(s);
+        return { rentalCharge: b.estimate, lateDays, lateFee, damage: dmg, total, paid, balance, kmDriven };
+      }
+
+      const canM = p.match(/^\/api\/bookings\/([^/]+)\/cancel$/);
+      if (method === 'POST' && canM) {
+        const b = s.bookings.find(x => x.bookingNo === decodeURIComponent(canM[1]));
+        if (!b || b.status !== 'booked') throw new Error('Only bookings that have not started can be cancelled');
+        b.status = 'cancelled'; saveDemoState(s); return { ok: true };
+      }
+
+      const payM = p.match(/^\/api\/payments\/([^/]+)$/);
+      if (method === 'GET' && payM) {
+        const b = s.bookings.find(x => x.bookingNo === decodeURIComponent(payM[1]));
+        if (!b) throw new Error('Booking not found');
+        const list = s.payments.filter(x => x.bookingId === b._id);
+        return { booking: b, payments: list, paid: round2(list.reduce((sum, x) => sum + x.amount, 0)) };
+      }
+
+      if (method === 'GET' && p === '/api/maintenance') {
+        return s.maintenance.map(m => ({ ...m, regNo: s.vehicles.find(x => x._id === m.vehicleId).regNo })).sort((a, b) => new Date(b.startDate) - new Date(a.startDate));
+      }
+
+      if (method === 'POST' && p === '/api/maintenance') {
+        const sd = parseIso(body.startDate), ed = parseIso(body.endDate);
+        if (ed <= sd) throw new Error('End date must be after the start date');
+        const v = s.vehicles.find(x => x.regNo === body.regNo.toUpperCase());
+        const clash = s.bookings.find(b => b.vehicleId === v._id && (b.status === 'booked' || b.status === 'active') && new Date(b.startDate) < ed && new Date(b.endDate) > sd);
+        if (clash) throw new Error('Vehicle has booking ' + clash.bookingNo + ' in that period');
+        const rec = { maintenanceNo: nextNo('maintenance', 'MNT-'), vehicleId: v._id, type: body.type, description: body.description || '', startDate: sd.toISOString(), endDate: ed.toISOString(), cost: null, status: 'scheduled' };
+        s.maintenance.push(rec); saveDemoState(s); return rec;
+      }
+
+      const msM = p.match(/^\/api\/maintenance\/([^/]+)\/start$/);
+      if (method === 'POST' && msM) {
+        const m = s.maintenance.find(x => x.maintenanceNo === decodeURIComponent(msM[1]));
+        const v = s.vehicles.find(x => x._id === m.vehicleId);
+        if (v.status !== 'available') throw new Error('Vehicle is ' + v.status + ', cannot go to maintenance now');
+        m.status = 'in_progress'; v.status = 'maintenance'; saveDemoState(s); return { ok: true };
+      }
+
+      const mcM = p.match(/^\/api\/maintenance\/([^/]+)\/complete$/);
+      if (method === 'POST' && mcM) {
+        const m = s.maintenance.find(x => x.maintenanceNo === decodeURIComponent(mcM[1]));
+        const v = s.vehicles.find(x => x._id === m.vehicleId);
+        m.status = 'done'; m.cost = Number(body.cost); v.status = 'available'; saveDemoState(s); return { ok: true };
+      }
+
+      if (method === 'GET' && p === '/api/reports/overview') {
+        const year = Number(u.searchParams.get('year') || todayUtc().getUTCFullYear());
+        const stMap = new Map();
+        s.vehicles.forEach(v => { const cur = stMap.get(v.status) || { count: 0, odo: 0 }; cur.count += 1; cur.odo += v.odometer; stMap.set(v.status, cur); });
+        const fleetStatus = [...stMap.entries()].map(([status, x]) => ({ status, vehicles: x.count, avgOdometer: Math.round(x.odo / x.count) }));
+        const t = todayUtc();
+        const overdueRentals = s.bookings.filter(b => b.status === 'active' && new Date(b.endDate) < t).map(b => {
+          const v = s.vehicles.find(x => x._id === b.vehicleId), c = s.customers.find(x => x._id === b.customerId);
+          return { bookingNo: b.bookingNo, regNo: v.regNo, customer: c.name, phone: c.phone, daysOverdue: daysDiff(b.endDate, t) };
+        });
+        const custMap = new Map();
+        s.bookings.filter(b => b.status === 'completed').forEach(b => { const cur = custMap.get(b.customerId) || { trips: 0, spent: 0 }; cur.trips += 1; cur.spent += b.finalCharge || 0; custMap.set(b.customerId, cur); });
+        const topCustomers = [...custMap.entries()].sort((a, b) => b[1].spent - a[1].spent).slice(0, 5).map(([cid, x]) => {
+          const c = s.customers.find(y => y._id === cid);
+          return { name: c.name, email: c.email, trips: x.trips, spent: round2(x.spent) };
+        });
+        const mMap = new Map();
+        s.maintenance.filter(m => m.status === 'done').forEach(m => { const cur = mMap.get(m.vehicleId) || { jobs: 0, totalCost: 0 }; cur.jobs += 1; cur.totalCost += m.cost || 0; mMap.set(m.vehicleId, cur); });
+        const maintenanceCost = [...mMap.entries()].map(([vid, x]) => { const v = s.vehicles.find(y => y._id === vid); return { regNo: v.regNo, vehicle: v.make + ' ' + v.model, jobs: x.jobs, totalCost: x.totalCost }; }).sort((a, b) => b.totalCost - a.totalCost);
+        const rMap = new Map();
+        s.payments.forEach(pay => { const d = new Date(pay.paidOn); if (d.getUTCFullYear() === year) { const m = d.getUTCMonth(); const cur = rMap.get(m) || { payments: 0, revenue: 0 }; cur.payments += 1; cur.revenue += pay.amount; rMap.set(m, cur); } });
+        const revenueByMonth = [...rMap.entries()].sort((a, b) => a[0] - b[0]).map(([m, x]) => ({ month: MONTHS[m], payments: x.payments, revenue: round2(x.revenue) }));
+        return { year, fleetStatus, overdueRentals, topCustomers, maintenanceCost, revenueByMonth };
+      }
+
+      if (method === 'GET' && p === '/api/reports/utilization') {
+        const from = parseIso(u.searchParams.get('from')), to = parseIso(u.searchParams.get('to')), pDays = daysDiff(from, to);
+        const act = s.bookings.filter(b => (b.status === 'active' || b.status === 'completed') && new Date(b.startDate) < to && new Date(b.endDate) > from);
+        return s.vehicles.map(v => {
+          let rentedDays = 0, trips = 0;
+          act.filter(b => b.vehicleId === v._id).forEach(b => {
+            const st = new Date(b.startDate) > from ? new Date(b.startDate) : from;
+            const en = new Date(b.endDate) < to ? new Date(b.endDate) : to;
+            rentedDays += daysDiff(st, en); trips += 1;
+          });
+          return { regNo: v.regNo, vehicle: v.make + ' ' + v.model, trips, rentedDays, utilization: round2((rentedDays / pDays) * 100) + '%' };
+        }).sort((a, b) => parseFloat(b.utilization) - parseFloat(a.utilization));
+      }
+
+      if (method === 'GET' && p === '/api/reports/revenue-by-type') {
+        const from = parseIso(u.searchParams.get('from')), to = parseIso(u.searchParams.get('to'));
+        const tMap = new Map();
+        s.payments.forEach(pay => {
+          const d = new Date(pay.paidOn);
+          if (d >= from && d < to) {
+            const b = s.bookings.find(x => x._id === pay.bookingId);
+            const v = b && s.vehicles.find(x => x._id === b.vehicleId);
+            if (!v) return;
+            const cur = tMap.get(v.type) || { payments: 0, revenue: 0 }; cur.payments += 1; cur.revenue += pay.amount; tMap.set(v.type, cur);
+          }
+        });
+        return [...tMap.entries()].map(([vehicleType, x]) => ({ vehicleType, payments: x.payments, revenue: round2(x.revenue) })).sort((a, b) => b.revenue - a.revenue);
+      }
+
+      throw new Error('Not found');
+    }
+
+    async function ensureMode() {
+      if (backendMode) return backendMode;
+      try {
+        const res = await fetch('/api/mode');
+        if (res.ok) {
+          const d = await res.json();
+          backendMode = d.mode || 'demo';
+        } else {
+          backendMode = 'demo';
+        }
+      } catch {
+        backendMode = 'demo';
+      }
+      const pill = document.getElementById('mode-pill');
+      const resetBtn = document.getElementById('reset-demo-btn');
+      if (backendMode === 'mongodb') {
+        pill.innerHTML = '<span class="dot dot-live"></span>MongoDB live';
+        resetBtn.style.display = 'none';
+      } else {
+        pill.innerHTML = '<span class="dot dot-booked"></span>Browser demo';
+        pill.style.background = 'var(--amber-soft)';
+        pill.style.color = 'var(--amber)';
+        resetBtn.style.display = 'inline-flex';
+      }
+      return backendMode;
+    }
 
     function toast(msg, isError = false) {
       const el = document.getElementById('toast');
@@ -940,6 +1311,10 @@
     }
 
     async function api(url, opts = {}) {
+      const mode = await ensureMode();
+      if (mode === 'demo') {
+        return localDemoApi(url, opts);
+      }
       const res = await fetch(url, {
         headers: { 'Content-Type': 'application/json' },
         ...opts

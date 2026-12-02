@@ -20,14 +20,14 @@ let demoStore = null;
 async function getBackend() {
   if (process.env.DEMO_MODE === '1') {
     if (!demoStore) demoStore = createDemoStore();
-    return demoStore;
+    return { mode: 'demo', ...demoStore };
   }
   try {
     await connect();
-    return mongoServices;
+    return { mode: 'mongodb', ...mongoServices };
   } catch {
     if (!demoStore) demoStore = createDemoStore();
-    return demoStore;
+    return { mode: 'demo', ...demoStore };
   }
 }
 
@@ -63,7 +63,11 @@ async function handleApi(req, res, urlObj) {
   const method = req.method;
 
   try {
-    const { vehicles, customers, bookings, returns, payments, maintenance, reports } = await getBackend();
+    const backend = await getBackend();
+    if (method === 'GET' && pathname === '/api/mode') {
+      return sendJson(res, 200, { mode: backend.mode });
+    }
+    const { vehicles, customers, bookings, returns, payments, maintenance, reports } = backend;
     // Vehicles
     if (method === 'GET' && pathname === '/api/vehicles') {
       const start = urlObj.searchParams.get('start');
